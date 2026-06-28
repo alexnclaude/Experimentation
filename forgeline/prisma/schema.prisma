@@ -1,0 +1,81 @@
+// ForgeLine — Prisma schema
+// Phase 0: authentication, RBAC, and the immutable audit trail primitive.
+// Engineering/quality entities are added in later phases against this same model.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+/// Role-based access control. Present from the first migration; every server
+/// action authorizes against these. Order is not significance — checks are explicit.
+enum Role {
+  OPERATOR
+  INSPECTOR
+  MANUFACTURING_ENGINEER
+  QUALITY_MANAGER
+  ADMIN
+}
+
+/// An authenticated user. Passwords are stored only as argon2 hashes.
+model User {
+  id           String   @id @default(cuid())
+  email        String   @unique
+  name         String
+  passwordHash String
+  role         Role     @default(OPERATOR)
+  active       Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  // Audit rows attributed to this user as the actor.
+  auditEntries AuditEntry[] @relation("AuditActor")
+
+  @@index([role])
+}
+
+/// Append-only audit trail. One row per controlled create/update/disposition:
+/// who, what changed (before -> after), when, and why.
+///
+/// Immutability is enforced at TWO layers:
+///   1. Application: all writes go through lib/audit.ts; nothing updates/deletes here.
+///   2. Database: a Postgres trigger (see migration) RAISES on UPDATE or DELETE.
+/// This is an AS9100 record-integrity requirement, not a convenience feature.
+model AuditEntry {
+  id        String   @id @default(cuid())
+  createdAt DateTime @default(now())
+
+  // Actor attribution. Nullable only for system/bootstrap events (e.g. first-run
+  // admin self-registration, where no prior authenticated user exists).
+  actorId   String?
+  actor     User?    @relation("AuditActor", fields: [actorId], references: [id], onDelete: SetNull)
+
+  // What was touched and how.
+  entity    String // e.g. "User", "WorkOrder", "SignOff"
+  entityId  String // primary key of the affected record
+  action    AuditAction
+
+  // Before/after snapshots as JSON. `before` is null on CREATE; `after` is null on DELETE.
+  before    Json?
+  after     Json?
+
+  // Why the change was made. Required for dispositions/overrides; recommended always.
+  reason    String?
+
+  @@index([entity, entityId])
+  @@index([actorId])
+  @@index([createdAt])
+}
+
+enum AuditAction {
+  CREATE
+  UPDATE
+  DELETE
+  SIGN_OFF
+  DISPOSITION
+  LOGIN
+}
